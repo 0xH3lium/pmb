@@ -21,18 +21,27 @@ def run_nls_laplace(dataset, model, initial=None, names=("N","m","J","C"), fixed
     # fixed values for non-free params
     full0=np.array([base["N"],base.get("m",0.0),base.get("J",0.0),base.get("C",1e6)],float)
     idx_free=[PARAM_INDEX[n] for n in names]; idx_obs=ds.obs_indices
-    # Precompile predict + jacobian once (full theta)
-    th=pt.vector("theta",dtype=pt_config.floatX)
-    pressures=model.symbolic_pressures(th[0],th[1],th[2],th[3],ds)
-    jac=pt.jacobian(pressures[ idx_obs ], th)
-    predict_fn=function([th],pressures[idx_obs]); jac_fn=function([th],jac)
+    # Pure-NumPy predict + central-FD Jacobian in log-space (~ms). Replaces
+    # compiling pt.jacobian(scan(...)) via g++ (one of the slowest compiles here).
+    def predict_fn(thv):
+        return model.predict_pressures_numpy(np.asarray(thv,float),ds)[:,idx_obs] if np.asarray(thv).ndim>1 else model.predict_pressures_numpy(np.asarray(thv,float),ds)[idx_obs]
+    def jac_fn(thv):  # d pred_obs / d theta (physical), for backward compat
+        thv=np.asarray(thv,float); J=np.empty((len(idx_obs),4))
+        for j in range(4):
+            h=max(abs(thv[j])*1e-6,1e-9); tp=thv.copy(); tm=thv.copy(); tp[j]+=h; tm[j]-=h
+            J[:,j]=(predict_fn(tp)-predict_fn(tm))/(2*h)
+        return J
     def unpack(z):
         thv=full0.copy(); thv[idx_free]=np.exp(z); return thv
     def resid(z):
-        return predict_fn(unpack(z).astype(pt_config.floatX))-ds.pressure_measured[idx_obs]
+        return predict_fn(unpack(z))-ds.pressure_measured[idx_obs]
     def jac_z(z):
-        thv=unpack(z); J=jac_fn(thv.astype(pt_config.floatX))[:,idx_free]
-        return J*np.exp(z)[None,:]  # d pred / d log theta
+        # central FD in log space: d pred / d log theta_free
+        h=1e-6; J=np.empty((len(idx_obs),len(z)))
+        for j in range(len(z)):
+            zp=z.copy(); zm=z.copy(); zp[j]+=h; zm[j]-=h
+            J[:,j]=(predict_fn(unpack(zp))-predict_fn(unpack(zm)))/(2*h)
+        return J
     z0=np.log(np.array([base[n] for n in names],float))
     lb=np.log(np.array([1e-3,1e-6,1e-6,1.0],float)[idx_free]); ub=np.log(np.array([1e4,5.0,1e4,1e10],float)[idx_free])
     sol=least_squares(resid,z0,jac=jac_z,bounds=(lb,ub),xtol=1e-12,ftol=1e-12,gtol=1e-12)

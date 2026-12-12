@@ -167,14 +167,56 @@ def _sigmoid_np(x): return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 def _smooth_split_np(p, pb, delta):
     if delta > 0.0:
         u = (pb - p) / delta
-        return pb - delta * _softplus_np(u), delta * _softplus_np(-u), _sigmoid_np(u), _sigmoid_np(-u)
+        sp = _softplus_np(u)  # softplus(-u) = softplus(u) - u
+        sig = _sigmoid_np(u)  # sigmoid(-u) = 1 - sigmoid(u)
+        return pb - delta * sp, delta * (sp - u), sig, 1.0 - sig
     return np.minimum(p, pb), np.maximum(p - pb, 0.0), np.where(p <= pb, 1.0, 0.0), np.where(p > pb, 1.0, 0.0)
 
 def _smooth_split_pt(p, pb, delta):
     if delta > 0.0:
         u = (pb - p) / delta
-        return pb - delta * pt.softplus(u), delta * pt.softplus(-u), pt.sigmoid(u), pt.sigmoid(-u)
+        sp = pt.softplus(u)   # softplus(-u) = softplus(u) - u
+        sig = pt.sigmoid(u)   # sigmoid(-u) = 1 - sigmoid(u)
+        return pb - delta * sp, delta * (sp - u), sig, 1.0 - sig
     return pt.minimum(p, pb), pt.maximum(p - pb, 0.0), pt.switch(p <= pb, 1.0, 0.0), pt.switch(p > pb, 1.0, 0.0)
+
+# Degree-20 Chebyshev (converted to power basis in scaled x) for Eg=1/Bg:
+# max rel. error on Bg ~1e-8 over [p_min, p_max] (validated at engine build;
+# falls back to the cubic spline if validation fails for exotic params).
+def _eg_poly_coeffs(params, deg=20):
+    lo, hi = float(params.pressure_min), float(params.pressure_max)
+    ctr, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+    xs = np.linspace(lo, hi, 1024)
+    eg = 1.0 / _bg_rb_scf(params, xs)
+    cheb = np.polynomial.chebyshev.Chebyshev.fit((xs - ctr) / half, eg, deg)
+    power = np.polynomial.chebyshev.cheb2poly(cheb.coef)  # ascending powers of scaled x
+    # validate on an independent dense grid
+    xt = np.linspace(lo, hi, 512); egt = 1.0 / _bg_rb_scf(params, xt)
+    approx = np.polynomial.polynomial.polyval((xt - ctr) / half, power)
+    if np.max(np.abs(approx - egt) / np.maximum(np.abs(egt), 1e-300)) > 1e-6:
+        return np.empty(0), ctr, half
+    return power, ctr, half
+
+def _eg_poly_eval_np(p, coeffs, ctr, half):
+    x = (np.clip(np.asarray(p, float), ctr - half, ctr + half) - ctr) / half
+    eg = np.polynomial.polynomial.polyval(x, coeffs)
+    deg = np.polynomial.polynomial.polyval(x, np.polynomial.polynomial.polyder(coeffs)) / half
+    return eg, deg
+
+def _eg_poly_eval_pt(p, coeffs, ctr, half):
+    """Horner eval of Eg polynomial (numpy ascending coeffs baked in as constants)."""
+    coeffs = np.asarray(coeffs, float)
+    lo, hi = ctr - half, ctr + half
+    x = (pt.clip(p, lo, hi) - ctr) / half
+    def horner(c):
+        out = pt.full(x.shape, float(c[-1]), dtype=x.dtype) if hasattr(x, 'shape') and x.ndim else pt.as_tensor_variable(float(c[-1]))
+        for a in c[::-1][1:]:
+            out = out * x + float(a)
+        return out
+    eg = horner(coeffs)
+    dcoeffs = coeffs[1:] * np.arange(1, len(coeffs))
+    deg = horner(dcoeffs) / half if len(dcoeffs) else pt.zeros_like(eg)
+    return eg, deg
 
 # --------------------------------------------------------------------------- #
 #  Tabulated lab PVT
@@ -223,6 +265,12 @@ class PVTEngine:
     _delta_p: float = field(default=0.0, repr=False)
     _rs_cal: float = field(default=1.0, repr=False)
     _rs_scale: float = field(default=1.0, repr=False)
+    _eg_coeffs: FloatArray = field(default=None, repr=False)  # ascending power coeffs (analytic only)
+    _eg_center: float = field(default=0.0, repr=False)
+    _eg_halfwidth: float = field(default=1.0, repr=False)
+    _rs_prefactor: float = field(default=0.0, repr=False)  # cal*gg*scale**1.2048
+    _sqrt_gg_go: float = field(default=0.0, repr=False)
+    _125_T: float = field(default=0.0, repr=False)
     _knots_tensor: object = field(init=False, repr=False, default=None)
     _bo_tensor: object = field(init=False, repr=False, default=None)
     _bg_tensor: object = field(init=False, repr=False, default=None)
@@ -236,15 +284,26 @@ class PVTEngine:
             object.__setattr__(self, n, pt.as_tensor_variable(arr if arr.size else np.zeros((0, 4), dtype=pt_config.floatX)))
         sat = self.knots if self._sat_knots is None else np.asarray(self._sat_knots, float)
         object.__setattr__(self, "_sat_knots_tensor", pt.as_tensor_variable(sat.astype(pt_config.floatX)))
+        # Precompute Standing constants once: rs = prefactor * p_eff**1.2048 (one pow, derivative free)
+        pr = self.params
+        object.__setattr__(self, "_sqrt_gg_go", float(np.sqrt(pr.gas_specific_gravity / _gamma_o(pr.api_gravity))))
+        object.__setattr__(self, "_125_T", float(1.25 * pr.reservoir_temperature_f))
+        # _rs_cal/_rs_scale may be unset for manually-constructed engines; derive then
+        cal = float(self._rs_cal) if self._rs_cal else float(_rs_cal(pr))
+        scale = float(self._rs_scale) if self._rs_scale else float(_rs_scale(pr))
+        object.__setattr__(self, "_rs_cal", cal); object.__setattr__(self, "_rs_scale", scale)
+        object.__setattr__(self, "_rs_prefactor", float(cal * pr.gas_specific_gravity * scale ** 1.2048))
 
     @classmethod
     def analytic(cls, params, eg_knots, eg_coefficients):
+        eg_coeffs, eg_ctr, eg_half = _eg_poly_coeffs(params)
         return cls(params=params, knots=np.asarray(eg_knots, float),
                    oil_coefficients=np.empty((0, 4)), gas_coefficients=np.asarray(eg_coefficients, float),
                    rs_coefficients=np.empty((0, 4)), _mode="analytical",
                    _sat_knots=np.asarray(eg_knots, float),
                    _co_above=float(params.oil_compress_above_pb), _delta_p=float(params.delta_p),
-                   _rs_cal=float(_rs_cal(params)), _rs_scale=float(_rs_scale(params)))
+                   _rs_cal=float(_rs_cal(params)), _rs_scale=float(_rs_scale(params)),
+                   _eg_coeffs=eg_coeffs, _eg_center=float(eg_ctr), _eg_halfwidth=float(eg_half))
 
     @classmethod
     def from_arrays(cls, knots, bo, bg, rs, params=None):
@@ -299,8 +358,11 @@ class PVTEngine:
         pr = self.params; pb = float(pr.bubble_point); delta = float(self._delta_p)
         p_arr = np.asarray(p, dtype=float)
         p_clip = np.clip(p_arr, self.knots[0], self.knots[-1])
-        # Bg from Eg spline: single searchsorted on the full/Eg knots
-        eg, deg = _eval_np(p_clip, self.knots, self.gas_coefficients)
+        if self._mode == "analytical" and self._eg_coeffs is not None and len(np.asarray(self._eg_coeffs)):
+            eg, deg = _eg_poly_eval_np(p_clip, self._eg_coeffs, float(self._eg_center), float(self._eg_halfwidth))
+        else:
+            # Bg from Eg spline: single searchsorted on the full/Eg knots
+            eg, deg = _eval_np(p_clip, self.knots, self.gas_coefficients)
         eg_safe = np.where(np.abs(eg) < 1e-12, np.where(eg >= 0, 1e-12, -1e-12), eg)
         bg = 1.0 / eg_safe; dbg = -deg / eg_safe ** 2
         if self._mode == "analytical":
@@ -324,13 +386,13 @@ class PVTEngine:
         pr = self.params; gg = pr.gas_specific_gravity; go = _gamma_o(pr.api_gravity); T = pr.reservoir_temperature_f
         p_eff, dp_pos, dpe, dpp = _smooth_split_np(np.asarray(p, float), pb, delta)
         p_safe = np.maximum(p_eff, 1e-9)
-        base = p_safe * self._rs_scale
-        rs = self._rs_cal * gg * np.maximum(base, 0) ** 1.2048
-        drs_dpeff = self._rs_cal * gg * 1.2048 * np.maximum(base, 0) ** 0.2048 * self._rs_scale
+        rs = self._rs_prefactor * p_safe ** 1.2048  # one pow
+        drs_dpeff = 1.2048 * rs / p_safe           # 0 extra pows (was base**0.2048)
         drs = drs_dpeff * dpe
-        f = rs * np.sqrt(gg / go) + 1.25 * T
-        bo_sat = 0.9759 + 0.00012 * f ** 1.2
-        dbo_sat_dp = 0.00012 * 1.2 * f ** 0.2 * np.sqrt(gg / go) * drs  # drs already includes dp_eff/dp
+        f = rs * self._sqrt_gg_go + self._125_T
+        bo_term = 0.00012 * f ** 1.2               # one pow
+        bo_sat = 0.9759 + bo_term
+        dbo_sat_dp = (1.2 * bo_term / f) * self._sqrt_gg_go * drs  # drs includes dp_eff/dp; 0 extra pows
         att = np.exp(-self._co_above * dp_pos)
         bo = bo_sat * att
         dbo = dbo_sat_dp * att - self._co_above * bo * dpp
@@ -339,8 +401,11 @@ class PVTEngine:
     # -- core evaluation (pytensor) ----------------------------------------- #
     def _eval_all_pt(self, p):
         pr = self.params; pb = float(pr.bubble_point); delta = float(self._delta_p)
-        # one searchsorted on Eg/full knots, shared by Bg (and reused below is per-knot-set)
-        eg, deg, _idx = _eval_pt_general(p, self._knots_tensor, self._bg_tensor)
+        if self._mode == "analytical" and self._eg_coeffs is not None and len(np.asarray(self._eg_coeffs)):
+            eg, deg = _eg_poly_eval_pt(p, self._eg_coeffs, float(self._eg_center), float(self._eg_halfwidth))
+        else:
+            # one searchsorted on Eg/full knots, shared by Bg
+            eg, deg, _idx = _eval_pt_general(p, self._knots_tensor, self._bg_tensor)
         eg_safe = pt.switch(pt.abs(eg) < 1e-12, pt.switch(pt.lt(eg, 0), -1e-12, 1e-12), eg)
         bg = 1.0 / eg_safe; dbg = -deg / eg_safe ** 2
         if self._mode == "analytical":
@@ -364,13 +429,13 @@ class PVTEngine:
         pr = self.params; gg = float(pr.gas_specific_gravity); go = float(_gamma_o(pr.api_gravity)); T = float(pr.reservoir_temperature_f)
         p_eff, dp_pos, dpe, dpp = _smooth_split_pt(p, pb, delta)
         p_safe = pt.maximum(p_eff, 1e-9)
-        base = p_safe * float(self._rs_scale)
-        rs = float(self._rs_cal) * gg * pt.maximum(base, 0.0) ** 1.2048
-        drs_dpeff = float(self._rs_cal) * gg * 1.2048 * pt.maximum(base, 0.0) ** 0.2048 * float(self._rs_scale)
+        rs = float(self._rs_prefactor) * p_safe ** 1.2048  # one pow
+        drs_dpeff = 1.2048 * rs / p_safe                    # 0 extra pows
         drs = drs_dpeff * dpe
-        f = rs * np.sqrt(gg / go) + 1.25 * T
-        bo_sat = 0.9759 + 0.00012 * f ** 1.2
-        dbo_sat_dp = 0.00012 * 1.2 * f ** 0.2 * np.sqrt(gg / go) * drs
+        f = rs * float(self._sqrt_gg_go) + float(self._125_T)
+        bo_term = 0.00012 * f ** 1.2
+        bo_sat = 0.9759 + bo_term
+        dbo_sat_dp = (1.2 * bo_term / f) * float(self._sqrt_gg_go) * drs
         att = pt.exp(-float(self._co_above) * dp_pos)
         bo = bo_sat * att
         dbo = dbo_sat_dp * att - float(self._co_above) * bo * dpp

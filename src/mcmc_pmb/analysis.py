@@ -69,28 +69,49 @@ def make_diagnostics(chain_or_idata, output_dir, log_posteriors=None, map_estima
     if log_posteriors is not None:
         fig,ax=plt.subplots(figsize=(10,4)); ax.plot(log_posteriors,lw=0.5,color="gray"); ax.set_xlabel("draw"); ax.set_ylabel("log posterior"); fig.savefig(output_dir/"log_posterior_convergence.png",bbox_inches="tight"); plt.close(fig)
 
+def _flat_indices(n, max_n, rng):
+    if n>max_n: return np.sort(rng.choice(n,max_n,replace=False))
+    return np.arange(n)
+
 def _draws_theta(chain_or_idata, max_n=300, rng=None):
+    arr,idata,_=_draws_theta_idx(chain_or_idata,max_n,rng); return arr, idata
+
+def _draws_theta_idx(chain_or_idata, max_n=300, rng=None):
+    """Theta subsample + flat (chain-major) indices into the full posterior, so
+    pressures/sigma/ppd rows can be picked with the *same* draws."""
     idata=_to_idata(chain_or_idata) if hasattr(chain_or_idata,"posterior") or isinstance(chain_or_idata,np.ndarray) else None
     if idata is not None and "theta" in idata.posterior: arr=idata.posterior["theta"].values.reshape(-1,4)
     elif idata is not None: arr=np.column_stack([idata.posterior[v].values.reshape(-1) for v in ["N","m","J","C"] if v in idata.posterior])
     else: arr=np.asarray(chain_or_idata)
     rng=rng or np.random.default_rng(0)
-    if len(arr)>max_n: arr=arr[rng.choice(len(arr),max_n,replace=False)]
-    return arr, idata
+    idx=_flat_indices(len(arr),max_n,rng)
+    return arr[idx], idata, idx
 
 def posterior_predictive_bands(chain_or_idata, model, dataset, max_curves=300):
-    ds=prepare_production_dataset(dataset); theta,idata=_draws_theta(chain_or_idata,max_curves)
-    fn=model.make_predict_function(ds); preds=np.array([fn(t.astype(pt_config.floatX)) for t in theta])
+    ds=prepare_production_dataset(dataset); theta,idata,flat=_draws_theta_idx(chain_or_idata,max_curves)
+    # Reuse posterior['pressures'] (already the exact forward solve per draw) when
+    # present; only fall back to re-solving (NumPy, batched) for bare chains.
+    if idata is not None and "pressures" in idata.posterior:
+        preds=idata.posterior["pressures"].values.reshape(-1,idata.posterior["pressures"].values.shape[-1])[flat]
+    else:
+        preds=model.predict_pressures_numpy(theta,ds)
     epi_lo,epi_hi=np.percentile(preds,2.5,axis=0),np.percentile(preds,97.5,axis=0)
-    # predictive: use idata ppd if present else Normal(mu, sigma draws)
     pred=None
     if idata is not None and hasattr(idata,"posterior_predictive") and idata.posterior_predictive is not None and "obs" in idata.posterior_predictive:
-        pp=idata.posterior_predictive["obs"].values.reshape(-1,idata.posterior_predictive["obs"].shape[-1])
-        if pp.shape[1]==len(ds.obs_indices): pred_full=np.full((pp.shape[0],ds.n_steps),np.nan); pred_full[:,ds.obs_indices]=pp; pred=pred_full
+        pp_all=idata.posterior_predictive["obs"].values.reshape(-1,idata.posterior_predictive["obs"].shape[-1])
+        if pp_all.shape[1]==len(ds.obs_indices) and pp_all.shape[0]==idata.posterior["theta"].values.reshape(-1,4).shape[0]:
+            pp=pp_all[flat]; pred_full=np.full((pp.shape[0],ds.n_steps),np.nan); pred_full[:,ds.obs_indices]=pp; pred=pred_full
+        elif pp_all.shape[1]==len(ds.obs_indices):
+            pred_full=np.full((pp_all.shape[0],ds.n_steps),np.nan); pred_full[:,ds.obs_indices]=pp_all; pred=pred_full
     if pred is None:
-        rng=np.random.default_rng(1); sig=np.array([50.0]*len(theta))
-        if idata is not None and "sigma" in idata.posterior: sig=idata.posterior["sigma"].values.reshape(-1); sig=sig[np.linspace(0,len(sig)-1,len(theta)).astype(int)] if len(sig)>=len(theta) else np.resize(sig,len(theta))
-        pred=preds+rng.normal(scale=sig[:,None],size=preds.shape)
+        rng=np.random.default_rng(1); sig=np.full(len(theta),50.0)
+        if idata is not None and "sigma" in idata.posterior:
+            s_all=idata.posterior["sigma"].values.reshape(-1); sig=s_all[flat] if len(s_all)==len(flat) or s_all.size>= (flat.max()+1 if len(flat) else 0) and s_all.size==idata.posterior["theta"].values.reshape(-1,4).shape[0] else np.resize(s_all,len(theta))
+        if idata is not None and "nu" in idata.posterior:
+            nu_all=idata.posterior["nu"].values.reshape(-1); nu=nu_all[flat] if nu_all.size==idata.posterior["theta"].values.reshape(-1,4).shape[0] else np.resize(nu_all,len(theta))
+            pred=preds+sig[:,None]*rng.standard_t(df=np.broadcast_to(nu[:,None],preds.shape))
+        else:
+            pred=preds+rng.normal(scale=sig[:,None],size=preds.shape)
     return {"theta":theta,"preds":preds,"epi_lo":epi_lo,"epi_hi":epi_hi,"pred_lo":np.nanpercentile(pred,2.5,axis=0),"pred_hi":np.nanpercentile(pred,97.5,axis=0),"pred_median":np.nanmedian(pred,axis=0),"epi_median":np.median(preds,axis=0)}
 
 def plot_posterior_predictive(chain_or_idata, model, production_data, output_dir, idata=None, n_curves=300, ax_pair=None):
@@ -112,11 +133,13 @@ def plot_posterior_predictive(chain_or_idata, model, production_data, output_dir
     return {"rmse":rmse,"coverage95":cov}
 
 def plot_probabilistic_drive_indices(chain_or_idata, model, production_data, output_dir, n_curves=200, axes=None):
-    _style(); ds=prepare_production_dataset(production_data); theta,_=_draws_theta(chain_or_idata,n_curves)
-    keys=["DDI","SDI","WDI","EDI"]; arr={k:[] for k in keys}
-    for th in theta:
-        di=model.drive_indices(th,ds)
-        for k in keys: arr[k].append(di[k])
+    _style(); ds=prepare_production_dataset(production_data); theta,idata,flat=_draws_theta_idx(chain_or_idata,n_curves)
+    keys=["DDI","SDI","WDI","EDI"]
+    pressures=None
+    if idata is not None and "pressures" in idata.posterior:
+        pressures=idata.posterior["pressures"].values.reshape(-1,idata.posterior["pressures"].values.shape[-1])[flat]
+    di=model.drive_indices_batch(theta,ds,pressures=pressures)  # one vectorized pass, no per-draw re-solves
+    arr={k:di[k] for k in keys}
     if axes is None: fig,axes=plt.subplots(4,1,figsize=(10,9),sharex=True)
     cols=[COLORS["median"],COLORS["pred"],COLORS["epi"],"#009E73"]
     for ax,k,c in zip(axes,keys,cols):

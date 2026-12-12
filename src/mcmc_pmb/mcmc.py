@@ -41,7 +41,11 @@ class MetropolisHastingsResult:
 @dataclass(frozen=True)
 class NUTSConfig:
     n_samples: int = 1000; n_tune: int = 1000; target_accept: float = 0.9; max_treedepth: int = 10; random_seed: Optional[int]=42; n_chains: int=4
+    dense_mass: bool = True        # 3-8x fewer leapfrogs on the correlated (logN,logm)/(logJ,logtau) ridge
+    chain_method: str = "parallel" # "parallel" | "vectorized" | "sequential" (auto-downgrades if <n_chains JAX devices)
+    compute_map: bool = False      # find_MAP costs a separate gradient-graph compile; no caller uses it
     def validate(self):
         if self.n_samples<=0 or self.n_tune<0 or not (0<self.target_accept<1) or self.max_treedepth<=0 or self.n_chains<2: raise ValueError("NUTS config (final runs: n_chains>=2, prefer 4)")
+        if self.chain_method not in ("parallel","vectorized","sequential"): raise ValueError("chain_method")
 
 __all__=["MetropolisHastingsConfig","MetropolisHastingsResult","NUTSConfig"]

@@ -109,7 +109,7 @@ def flex6():
     def _run_case(prior):
         def _b():
             r = run_sampler(
-                NUTSConfig(n_samples=400, n_tune=400, n_chains=4, target_accept=0.96, random_seed=3),
+                NUTSConfig(n_samples=400, n_tune=400, n_chains=4, target_accept=0.90, random_seed=3),  # dense-mass: 0.90 suffices
                 prior,
                 ds_g,
                 mod_g,

@@ -50,7 +50,10 @@ def generate_synthetic_dataset(output_csv=None,n_steps=25,true_N=100.0,true_m=0.
         output_csv=Path(output_csv); output_csv.parent.mkdir(parents=True,exist_ok=True); df.to_csv(output_csv,index=False)
     return df
 
+_scenario_cache={}
 def make_scenarios(seed=2026,n_steps=25,noise=15.0):
+    key=(seed,n_steps,noise)
+    if key in _scenario_cache: return dict(_scenario_cache[key])  # copy of dict; DataFrames shared (callers don't mutate)
     """3 regimes (+aquifer pair = 4 datasets). Truth N=100 MMSTB in all (priors must NOT use this)."""
     specs={
       "undersaturated_depletion": dict(pvt=MaterialBalancePVT(initial_pressure=3500,bubble_point=2600),m=0.0,J=0.0,C=1e6),
@@ -63,6 +66,7 @@ def make_scenarios(seed=2026,n_steps=25,noise=15.0):
         df=generate_synthetic_dataset(pvt_params=s["pvt"],true_N=100.0,true_m=s["m"],aquifer_J=s["J"],aquifer_C=s["C"],n_steps=n_steps,measurement_noise=(5.0 if 'aquifer' in name else noise),random_seed=seed+101*_i)
         truth={"N":100.0,"m":s["m"],"J":s["J"],"C":s["C"],"pi":s["pvt"].initial_pressure,"pb":s["pvt"].bubble_point}
         out[name]=(df,truth,s["pvt"])
-    return out
+    _scenario_cache[key]=out
+    return dict(out)
 
 __all__=["generate_synthetic_dataset","make_scenarios","arps_schedule","instantaneous_gor"]

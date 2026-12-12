@@ -1,4 +1,5 @@
-import sys
+import os, sys
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent

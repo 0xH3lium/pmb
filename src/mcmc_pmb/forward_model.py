@@ -1,6 +1,7 @@
 
 """Forward material balance: Fetkovich(pbar) + safeguarded Newton + exact IFT via disconnected_grad."""
 from __future__ import annotations
+import hashlib
 from dataclasses import dataclass, field, replace
 from typing import Optional, Sequence, Union
 import numpy as np, pandas as pd
@@ -93,7 +94,7 @@ class MaterialBalanceModel:
     aquifer_capacity: float=1.0e6
     water_fvf: float=1.0
     pressure_bounds: tuple=(100.0,5000.0)
-    newton_steps: int=15
+    newton_steps: int=8  # 8 vectorized steps suffice (quadratic conv. from p_prev); was 15 unrolled copies (~2x graph)
     newton_damping: float=1.0
     newton_tol: float=1e-6
     jacobian_epsilon: float=1e-12
@@ -112,34 +113,105 @@ class MaterialBalanceModel:
         if self.pvt_engine is not None: object.__setattr__(self,"pvt_params",engine.params)
     @property
     def eff_compressibility(self): return self._context.eff_compressibility
-    def symbolic_pressures(self,N,m,J,C,dataset,Np_seq=None,Rp_seq=None):
+    def symbolic_pressures(self,N,m,J,C,dataset,Np_seq=None,Rp_seq=None,use_aquifer=None):
         dtype=pt_config.floatX
         Np=pt.as_tensor_variable(dataset.Np.astype(dtype)) if Np_seq is None else pt.as_tensor_variable(Np_seq)
         Rp=pt.as_tensor_variable(dataset.Rp.astype(dtype)) if Rp_seq is None else pt.as_tensor_variable(Rp_seq)
         Wp=pt.as_tensor_variable(dataset.Wp.astype(dtype)); steps=pt.as_tensor_variable(dataset.step_days.astype(dtype))
         ctx=self._context
+        if use_aquifer is None:
+            # Detect a constant-zero J (e.g. pt.zeros / Deterministic(0)) when possible.
+            try:
+                use_aquifer=not (hasattr(J,'data') and np.asarray(J.data).size==1 and float(np.asarray(J.data))==0.0)
+            except Exception:
+                use_aquifer=True
+        if not use_aquifer:
+            # J==0: We==0 identically, no state coupling => solve all timesteps as one
+            # vector (NO scan and NO scan adjoint in forward or backward pass).
+            lo,hi=ctx.pressure_bounds; pi=np.array(ctx.initial_pressure,dtype=dtype)
+            p_d=disconnected_grad(pt.full(Np.shape, pi, dtype=dtype))
+            Nd=disconnected_grad(N); md=disconnected_grad(m)
+            Npd=disconnected_grad(Np); Rpd=disconnected_grad(Rp); Wpd=disconnected_grad(Wp)
+            Jd=disconnected_grad(pt.zeros((),dtype=dtype)); Cd=disconnected_grad(pt.full((),1.0e6,dtype=dtype))
+            p=p_d; we0=pt.zeros_like(p_d); pp0=p_d
+            for _ in range(ctx.newton_steps):
+                R,dR,_,_=_residual(p,Nd,md,Npd,Rpd,Wpd,we0,pp0,disconnected_grad(steps),ctx,Jd,Cd)
+                dR_safe=pt.switch(pt.abs(dR)<1e-12, pt.switch(pt.lt(dR,0),-1e-12,1e-12), dR)
+                cand=pt.clip(p-R/dR_safe,lo,hi)
+                p=pt.switch(pt.lt(pt.abs(R),ctx.tolerance),p,cand)
+            p_star=disconnected_grad(p)
+            # live IFT correction (one step, params live)
+            R_live,dR_live,_,_=_residual(p_star,N,m,Np,Rp,Wp,we0,pp0,steps,ctx,J,C)
+            dR_safe=pt.switch(pt.abs(dR_live)<1e-12, pt.switch(pt.lt(dR_live,0),-1e-12,1e-12), dR_live)
+            p_out=p_star-R_live/disconnected_grad(dR_safe)
+            return pt.set_subtensor(p_out[0], pt.as_tensor_variable(pi)) if hasattr(p_out,'shape') else p_out
         def step(np_t,rp_t,wp_t,dt_t,prev_p,prev_we,Np_,mp_,J_,C_):
-            # t=0 handled naturally (root=pi) but enforce exact when dt==0 and Np==0
             p_next,we_next=_newton_ifT(prev_p,prev_p,prev_we,dt_t,Np_,mp_,np_t,rp_t,wp_t,ctx,J_,C_)
             return p_next,we_next
         out,_=scan(step,sequences=[Np,Rp,Wp,steps],outputs_info=[pt.as_tensor_variable(np.array(ctx.initial_pressure,dtype=dtype)),pt.as_tensor_variable(np.array(0.0,dtype=dtype))],non_sequences=[N,m,J,C],strict=False)
         return out[0]
     def symbolic_components(self,N,m,J,C,dataset):
         return self.symbolic_pressures(N,m,J,C,dataset)
+    def _dataset_key(self,dataset):
+        ds=dataset if isinstance(dataset,ProductionDataset) else prepare_production_dataset(dataset)
+        h=hashlib.sha256()
+        for a in (ds.time_days,ds.Np,ds.Rp,ds.Wp,ds.step_days): h.update(np.ascontiguousarray(a,float).tobytes())
+        return h.hexdigest()
     def make_predict_function(self,dataset):
-        key=id(dataset)
+        # Keyed on dataset *content* (not id()): same arrays twice -> one compile.
+        key=self._dataset_key(dataset)
         if key in self._predict_cache: return self._predict_cache[key]
+        ds=dataset if isinstance(dataset,ProductionDataset) else prepare_production_dataset(dataset)
         th=pt.vector("theta",dtype=pt_config.floatX)
-        # support 2,3,4 length via padded inputs? require 4 for predict_fn; frequentist builds own graph for subsets
-        pressures=self.symbolic_pressures(th[0],th[1],th[2],th[3],dataset)
+        pressures=self.symbolic_pressures(th[0],th[1],th[2],th[3],ds)
         fn=function([th],pressures); self._predict_cache[key]=fn; return fn
+    # -- pure-NumPy solver (no PyTensor compile; batched over theta rows) --
+    def _residual_np(self,p_batch,N,m,Np_t,Rp_t,Wp_t,we_prev,p_prev,dt,J,C):
+        ctx=self._context; Bo,dBo,Bg,dBg,Rs,dRs=self.pvt_engine.evaluate_all_numpy(p_batch)
+        Ns=np.maximum(N,1e-9)*1e6
+        lhs=Np_t*(Bo+(Rp_t-Rs)*Bg)+Wp_t*ctx.Bw
+        dlhs=Np_t*(dBo+(Rp_t-Rs)*dBg-dRs*Bg)
+        Eo=Ns*((Bo-ctx.Boi)+(ctx.Rsi-Rs)*Bg); dEo=Ns*(dBo-dRs*Bg+(ctx.Rsi-Rs)*dBg)
+        Eg=Ns*m*ctx.Boi*((Bg/ctx.Bgi)-1.0); dEg=Ns*m*ctx.Boi*(dBg/ctx.Bgi)
+        Efw=Ns*ctx.Boi*(1.0+m)*ctx.eff_compressibility*(ctx.initial_pressure-p_batch); dEfw=-Ns*ctx.Boi*(1.0+m)*ctx.eff_compressibility
+        Cs=np.maximum(C,1e-9); pbar=0.5*(p_prev+p_batch); pa=ctx.initial_pressure-we_prev/Cs
+        factor=1.0-np.exp(-J*dt/Cs); we=we_prev+Cs*(pa-pbar)*factor; dwe=-0.5*Cs*factor
+        return lhs-(Eo+Eg+Efw+we), dlhs-(dEo+dEg+dEfw+dwe), we
+    def predict_pressures_numpy(self,parameters,dataset):
+        """Pressures for theta (4,), (2,), (3,) or batched (...,4)/(...,2). Returns (...,n_steps). ~ms, no compile."""
+        ds=dataset if isinstance(dataset,ProductionDataset) else prepare_production_dataset(dataset)
+        th=np.asarray(parameters,float)
+        single=th.ndim==1
+        th2=th[None,:] if single else th.reshape(-1,th.shape[-1])
+        if th2.shape[1]==2: full=np.column_stack([th2[:,0],th2[:,1],np.zeros(len(th2)),np.full(len(th2),1e6)])
+        elif th2.shape[1]==3: full=np.column_stack([th2,np.full(len(th2),1e6)])
+        elif th2.shape[1]==4: full=th2
+        else: raise ValueError("theta last dim 2-4")
+        N,m,J,C=[full[:,i] for i in range(4)]
+        ctx=self._context; lo,hi=ctx.pressure_bounds; n=ds.n_steps
+        out=np.full((len(full),n),ctx.initial_pressure)
+        p_prev=np.full(len(full),ctx.initial_pressure); we_prev=np.zeros(len(full))
+        aquifer=np.abs(J)>0
+        for i in range(n):
+            if i==0:
+                out[:,i]=ctx.initial_pressure; continue
+            p=np.clip(p_prev.copy(),lo,hi)
+            for _ in range(20):
+                R,dR,we=self._residual_np(p,N,m,ds.Np[i],ds.Rp[i],ds.Wp[i],we_prev,p_prev,ds.step_days[i],J,C)
+                if np.max(np.abs(R))<max(ctx.tolerance,1e-9): break
+                dR=np.where(np.abs(dR)<1e-12,np.where(dR<0,-1e-12,1e-12),dR)
+                cand=np.clip(p-R/dR,lo,hi)
+                p=np.where(np.abs(R)<ctx.tolerance,p,cand)
+            else:
+                R,dR,we=self._residual_np(p,N,m,ds.Np[i],ds.Rp[i],ds.Wp[i],we_prev,p_prev,ds.step_days[i],J,C)
+            # exact IFT-style final correction is unnecessary in value space; Newton root is the solution
+            _,_,we=self._residual_np(p,N,m,ds.Np[i],ds.Rp[i],ds.Wp[i],we_prev,p_prev,ds.step_days[i],J,C)
+            we=np.where(aquifer,we,0.0)
+            out[:,i]=p; p_prev=p.copy(); we_prev=we
+        return out[0] if single else out.reshape(th.shape[:-1]+(n,))
     def predict_pressures(self,parameters,production_data):
-        ds=production_data if isinstance(production_data,ProductionDataset) else prepare_production_dataset(production_data)
-        th=np.asarray(parameters,dtype=float)
-        if th.size==2: th=np.array([th[0],th[1],0.0,1e6])
-        elif th.size==3: th=np.array([th[0],th[1],th[2],1e6])
-        elif th.size!=4: raise ValueError("theta len 2-4")
-        return self.make_predict_function(ds)(th.astype(pt_config.floatX))
+        # Pure NumPy path: identical Newton root, no PyTensor C compile per dataset/model.
+        return self.predict_pressures_numpy(parameters,production_data)
     def _build_single_step_fn(self):
         if self._single_step_fn is not None: return self._single_step_fn
         dtype=pt_config.floatX
@@ -147,10 +219,20 @@ class MaterialBalanceModel:
         p_next,we_next=_newton_ifT(vals[0],vals[0],vals[1],vals[2],vals[3],vals[4],vals[5],vals[6],vals[7],self._context,vals[8],vals[9])
         fn=function(vals,[p_next,we_next]); object.__setattr__(self,"_single_step_fn",fn); return fn
     def solve_single_step(self,initial_pressure,we_prev,dt,N,m,Np,Rp,Wp,aquifer_index=None,aquifer_capacity=None):
-        J=self.aquifer_index if aquifer_index is None else aquifer_index
-        C=self.aquifer_capacity if aquifer_capacity is None else aquifer_capacity
-        p,w=self._build_single_step_fn()(float(initial_pressure),float(we_prev),float(dt),float(N),float(m),float(Np),float(Rp),float(Wp),float(J),float(C))
-        return float(p),float(w)
+        """Pure-NumPy single Newton step (replaces per-instance PyTensor C compile)."""
+        J=float(self.aquifer_index if aquifer_index is None else aquifer_index)
+        C=float(self.aquifer_capacity if aquifer_capacity is None else aquifer_capacity)
+        if float(dt)==0.0 and float(Np)==0.0:
+            return float(initial_pressure),float(we_prev)
+        ctx=self._context; lo,hi=ctx.pressure_bounds
+        p=np.clip(np.array([float(initial_pressure)]),lo,hi); we=np.array([float(we_prev)])
+        for _ in range(20):
+            R,dR,we_new=self._residual_np(p,np.array([float(N)]),float(m),float(Np),float(Rp),float(Wp),we,np.array([float(initial_pressure)]),float(dt),J,C)
+            if abs(float(R[0]))<max(ctx.tolerance,1e-9): we=we_new; break
+            d=np.where(np.abs(dR)<1e-12,np.where(dR<0,-1e-12,1e-12),dR)
+            p=np.clip(p-R/d,lo,hi); we=we_new
+        if J==0.0: we=np.zeros_like(we)
+        return float(p[0]),float(we[0])
     def forward_components(self,theta,dataset):
         """Return (pressures, We, F, Eo, Eg, Efw) numpy trajectories at theta=(N,m,J,C)."""
         ds=dataset if isinstance(dataset,ProductionDataset) else prepare_production_dataset(dataset)
@@ -171,10 +253,26 @@ class MaterialBalanceModel:
             pa=ctx.initial_pressure-we_prev/Cs; pbar=0.5*(pressures[i-1]+pressures[i])
             we_prev=we_prev+Cs*(pa-pbar)*(1-np.exp(-J*dt/Cs)); We[i]=we_prev
         return pressures,We,F,Eo,Eg,Efw
+    def drive_indices_batch(self,thetas,dataset,pressures=None):
+        """Vectorized drive indices for batched thetas (...,4) given pressures (...,n) or solved in NumPy."""
+        ds=dataset if isinstance(dataset,ProductionDataset) else prepare_production_dataset(dataset)
+        th=np.asarray(thetas,float); single=th.ndim==1; th2=th[None,:] if single else th.reshape(-1,4)
+        N=th2[:,0:1]; m=th2[:,1:2]; J=th2[:,2]; C=np.maximum(th2[:,3],1e-9)
+        p=np.asarray(pressures,float).reshape(len(th2),-1) if pressures is not None else self.predict_pressures_numpy(th2,ds)
+        Bo,_=self.pvt_engine.oil_fvf_numpy(p); Bg,_=self.pvt_engine.gas_fvf_numpy(p); Rs,_=self.pvt_engine.solution_gor_numpy(p)
+        ctx=self._context; Ns=N*1e6
+        F=ds.Np[None,:]*(Bo+(ds.Rp[None,:]-Rs)*Bg)+ds.Wp[None,:]*ctx.Bw
+        Eo=Ns*((Bo-ctx.Boi)+(ctx.Rsi-Rs)*Bg); Eg=Ns*m*ctx.Boi*((Bg/ctx.Bgi)-1.0)
+        Efw=Ns*ctx.Boi*(1+m)*ctx.eff_compressibility*(ctx.initial_pressure-p)
+        We=np.zeros_like(p); we_prev=np.zeros(len(th2))
+        for i in range(1,p.shape[1]):
+            pa=ctx.initial_pressure-we_prev/C; pbar=0.5*(p[:,i-1]+p[:,i])
+            we_prev=we_prev+C*(pa-pbar)*(1-np.exp(-J*ds.step_days[i]/C)); we_prev=np.where(J==0,0.0,we_prev); We[:,i]=we_prev
+        tot=np.where(F==0,np.nan,F)
+        out={"DDI":Eo/tot,"SDI":Eg/tot,"WDI":We/tot,"EDI":Efw/tot,"pressures":p,"We":We,"F":F,"Eo":Eo,"Eg":Eg,"Efw":Efw}
+        return {k:(v[0] if single else v.reshape(th.shape[:-1]+(ds.n_steps,))) for k,v in out.items()}
     def drive_indices(self,theta,dataset):
-        p,We,F,Eo,Eg,Efw=self.forward_components(theta,dataset)
-        tot=F.copy(); tot[tot==0]=np.nan
-        return {"DDI":Eo/tot,"SDI":Eg/tot,"WDI":We/tot,"EDI":Efw/tot,"pressures":p,"We":We,"F":F,"Eo":Eo,"Eg":Eg,"Efw":Efw}
+        return self.drive_indices_batch(theta,dataset)
     # backward compat aliases
     def forward_trajectory(self,theta,dataset): return self.forward_components(theta,dataset)
 

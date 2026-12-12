@@ -1,6 +1,8 @@
 """Generate 6 publication figures (300 dpi). Usage: uv run python scripts/generate_figures.py [--only 1,3]"""
 from __future__ import annotations
-import sys; sys.path.insert(0,str(__import__('pathlib').Path(__file__).resolve().parents[1]/"src")); sys.path.insert(0,str(__import__('pathlib').Path(__file__).resolve().parent))
+import os, sys
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")  # before any jax import: parallel chains
+sys.path.insert(0,str(__import__('pathlib').Path(__file__).resolve().parents[1]/"src")); sys.path.insert(0,str(__import__('pathlib').Path(__file__).resolve().parent))
 import numpy as np, pandas as pd, matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
@@ -26,7 +28,7 @@ def _prior_for(name,truth,tight_m=False,rho=0.0):
     return PriorParameters(mode=mode,median_N=80.,log_std_N=0.5,median_m=0.3,log_std_m=0.15 if tight_m else 0.6,
         rho_log_N_m=rho,median_J=10.,log_std_J=1.5,median_C=5e5,log_std_C=1.5,use_aquifer=truth["J"]>0)
 
-def _run(name,ds,model,prior,target_accept=0.98):
+def _run(name,ds,model,prior,target_accept=0.90):  # dense-mass NUTS: 0.90-0.92 suffices (was 0.98 diagonal-mass)
     def b():
         r=run_sampler(NUTSConfig(n_samples=400,n_tune=400,n_chains=4,target_accept=target_accept,random_seed=3),prior,ds,model,sampler_type="nuts")
         return r.idata, r.runtime_sec
@@ -59,14 +61,15 @@ def fig2():
     df2=generate_synthetic_dataset(pvt_params=MaterialBalancePVT(initial_pressure=3200,bubble_point=3200),true_N=100.,true_m=0.5,aquifer_J=0.,n_steps=20,measurement_noise=15.,random_seed=11)
     ds2=prepare_production_dataset(df2); model2=MaterialBalanceModel(pvt_params=MaterialBalancePVT(initial_pressure=3200,bubble_point=3200))
     nls=run_nls_laplace(ds2,model2,initial={"N":70.,"m":0.2},names=("N","m")); sigma=nls["sigma"]
-    pred=model2.make_predict_function(ds2); idx=ds2.obs_indices; y=ds2.pressure_measured[idx]
+    idx=ds2.obs_indices; y=ds2.pressure_measured[idx]
     Ns=np.linspace(30,220,45); ms=np.linspace(0.02,1.6,35); Z=np.zeros((len(ms),len(Ns)))
     prior=PriorParameters(mode="gas_cap",median_N=80.,log_std_N=0.5,median_m=0.3,log_std_m=0.6,use_aquifer=False)
-    for i,mv in enumerate(ms):
-        for j,Nv in enumerate(Ns):
-            pr=pred(np.array([Nv,mv,0.,1e6],pt_config.floatX)); ll=np.sum(norm.logpdf(y,loc=pr[idx],scale=max(sigma,5.)))
-            lp=norm.logpdf(np.log(Nv),np.log(80),0.5)+norm.logpdf(np.log(mv),np.log(0.3),0.6)-np.log(Nv)-np.log(mv)
-            Z[i,j]=ll+lp
+    # Vectorized grid solve (was 1575 compiled-function calls): one batched NumPy pass.
+    NN,MM=np.meshgrid(Ns,ms); thetas=np.column_stack([NN.ravel(),MM.ravel(),np.zeros(NN.size),np.full(NN.size,1e6)])
+    prs=model2.predict_pressures_numpy(thetas,ds2)[:,idx]
+    ll=np.sum(norm.logpdf(y[None,:],loc=prs,scale=max(sigma,5.)),axis=1)
+    lp=norm.logpdf(np.log(NN.ravel()),np.log(80),0.5)+norm.logpdf(np.log(MM.ravel()),np.log(0.3),0.6)-np.log(NN.ravel())-np.log(MM.ravel())
+    Z=(ll+lp).reshape(len(ms),len(Ns))
     def nuts_b():
         r=run_sampler(NUTSConfig(n_samples=400,n_tune=400,n_chains=2,target_accept=0.9,random_seed=2),prior,ds2,model2,sampler_type="nuts"); return r.idata,r.runtime_sec
     idata_n=get_idata("fig2_nuts",nuts_b)
@@ -139,10 +142,12 @@ def fig5():
     ax.set_xlabel("N [MMSTB]"); ax.set_ylabel("m"); ax.legend(); ax.set_title("Field posterior vs HO/NLS")
     ax2=fig.add_subplot(gs[0,1]); plot_probabilistic_drive_indices(idata,model,ds,None,n_curves=120,axes=None) if False else None
     # drive indices on ax2 as stacked median lines
-    from mcmc_pmb.analysis import _draws_theta
-    thetas,_=_draws_theta(idata,120); di=[model.drive_indices(x,ds) for x in thetas]
+    from mcmc_pmb.analysis import _draws_theta_idx
+    thetas,_,_flat=_draws_theta_idx(idata,120)
+    _press=idata.posterior["pressures"].values.reshape(-1,idata.posterior["pressures"].values.shape[-1])[_flat] if "pressures" in idata.posterior else None
+    di=model.drive_indices_batch(thetas,ds,pressures=_press)
     for key,col in zip(["DDI","SDI","WDI","EDI"],CB):
-        arr=np.array([d[key] for d in di]); med=np.nanmedian(arr,axis=0); lo=np.nanpercentile(arr,5,axis=0); hi=np.nanpercentile(arr,95,axis=0); msk=ds.obs_mask
+        arr=di[key]; med=np.nanmedian(arr,axis=0); lo=np.nanpercentile(arr,5,axis=0); hi=np.nanpercentile(arr,95,axis=0); msk=ds.obs_mask
         ax2.fill_between(ds.time_days[msk],lo[msk],hi[msk],color=col,alpha=0.25); ax2.plot(ds.time_days[msk],med[msk],color=col,label=key)
     ax2.set_xlabel("days"); ax2.set_ylabel("drive fraction"); ax2.legend(ncol=4,fontsize=8); ax2.set_title("Probabilistic drive indices (90% CrI)")
     summ=summarize_chain(idata,prior=prior); summ.to_csv(OUT/"fig5_summary.csv",index=False)
@@ -155,7 +160,7 @@ def fig6():
     df,truth,model,ds=_scenario("gas_cap")
     idata_lo=_run("fig3_gas_cap",ds,model,_prior_for("gas_cap",truth))
     prior_tight=_prior_for("gas_cap",truth,tight_m=True,rho=-0.6)
-    idata_hi=_run("fig6_tight_goc",ds,model,prior_tight,target_accept=0.98)
+    idata_hi=_run("fig6_tight_goc",ds,model,prior_tight,target_accept=0.90)
     fig,axes=plt.subplots(1,3,figsize=(13,4.5))
     for ax,idata,lab,col in [(axes[0],idata_lo,"log_std_m=0.6, rho=0",CB[0]),(axes[1],idata_hi,"log_std_m=0.15, rho=-0.6",CB[1])]:
         th=idata.posterior["theta"].values.reshape(-1,4); ax.scatter(th[:,0],th[:,1],s=8,alpha=0.4,color=col); ax.set_xlabel("N"); ax.set_ylabel("m"); ax.set_title(lab); ax.set_xlim(20,240); ax.set_ylim(0,1.0)

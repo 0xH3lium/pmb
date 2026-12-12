@@ -71,7 +71,7 @@ def plot_flex2_editorial():
     )
     model = MaterialBalanceModel(pvt_params=pvt)
     ds = prepare_production_dataset(df)
-    pred = model.make_predict_function(ds)
+    pred = lambda th: model.predict_pressures_numpy(np.asarray(th, float), ds)  # NumPy, no compile; batchable
     idx = ds.obs_indices
     y_obs = ds.pressure_measured[idx]
     y_true = df["Pressure_truth"].to_numpy()
@@ -80,18 +80,15 @@ def plot_flex2_editorial():
     # --- 2. High-resolution exact posterior density (smooth via bicubic upsample) ---
     Ns_c = np.linspace(45.0, 195.0, 75)
     ms_c = np.linspace(0.02, 1.35, 70)
-    Z_c = np.empty((len(ms_c), len(Ns_c)))
-    for i, mv in enumerate(ms_c):
-        for j, Nv in enumerate(Ns_c):
-            pr = pred(np.array([Nv, mv, 0.0, 1e6], pt_config.floatX))
-            ll = np.sum(norm.logpdf(y_obs, loc=pr[idx], scale=15.0))
-            lp = (
-                norm.logpdf(np.log(Nv), np.log(80.0), 0.5)
-                + norm.logpdf(np.log(mv), np.log(0.3), 0.6)
-                - np.log(Nv)
-                - np.log(mv)
-            )
-            Z_c[i, j] = ll + lp
+    # One batched NumPy solve for the whole 75x70 grid (was 5250 compiled calls).
+    NN, MM = np.meshgrid(Ns_c, ms_c)
+    _thetas = np.column_stack([NN.ravel(), MM.ravel(), np.zeros(NN.size), np.full(NN.size, 1e6)])
+    _prs = model.predict_pressures_numpy(_thetas, ds)[:, idx]
+    _ll = np.sum(norm.logpdf(y_obs[None, :], loc=_prs, scale=15.0), axis=1)
+    _lp = (norm.logpdf(np.log(NN.ravel()), np.log(80.0), 0.5)
+           + norm.logpdf(np.log(MM.ravel()), np.log(0.3), 0.6)
+           - np.log(NN.ravel()) - np.log(MM.ravel()))
+    Z_c = (_ll + _lp).reshape(len(ms_c), len(Ns_c))
 
     # Upsample smooth log-posterior 3x -> 225x210 for razor-sharp contours
     Z = zoom(Z_c, 3, order=3)
