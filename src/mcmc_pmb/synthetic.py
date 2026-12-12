@@ -1,130 +1,68 @@
-"""Utilities for generating physically-consistent synthetic datasets."""
-
+"""Arps-declining synthetic generator; physically consistent scenarios."""
 from __future__ import annotations
-
 from pathlib import Path
 from typing import Optional
+import numpy as np, pandas as pd
+from .forward_model import MaterialBalanceModel, ProductionDataset, prepare_production_dataset
+from .pvt import MaterialBalancePVT
 
-import numpy as np
-import pandas as pd
+def arps_schedule(time_days, final_Np=8e6, b=0.5, Di=0.0015):
+    """Hyperbolic decline q=qi/(1+b Di t)^(1/b), scaled so cumulative=trapz hits final_Np."""
+    t=np.asarray(time_days,float)
+    q_shape=1.0/(1+b*Di*t)**(1/b)
+    cum=np.zeros_like(t)
+    if len(t)>1: cum[1:]=np.cumsum(0.5*(q_shape[1:]+q_shape[:-1])*np.diff(t))
+    scale=final_Np/cum[-1] if cum[-1]>0 else 0
+    rates=q_shape*scale; cum*=scale
+    return rates,cum
 
-from .forward_model import MaterialBalanceModel
-from .pvt import MaterialBalancePVT, PVTEngine
+def instantaneous_gor(p, params, engine, gas_coeff=0.8):
+    rs,_=engine.solution_gor_numpy(float(p)); rs=float(rs)
+    if p>=params.bubble_point: return rs
+    return rs + gas_coeff*max(params.bubble_point-p,0.0)
 
-
-def _calculate_instantaneous_gor(
-    pressure: float,
-    params: MaterialBalancePVT,
-    engine: PVTEngine,
-    gas_prod_coefficient: float,
-) -> float:
-    """Calculate the instantaneous producing GOR based on reservoir pressure."""
-
-    rs_at_p, _ = engine.solution_gor_numpy(pressure)
-    rs_at_p = float(rs_at_p)
-
-    if pressure >= params.bubble_point:
-        return rs_at_p
-
-    drawdown = params.bubble_point - pressure
-    excess_gor = gas_prod_coefficient * drawdown
-    return rs_at_p + excess_gor
-
-
-def generate_synthetic_dataset(
-    output_csv: Optional[Path] = None,
-    n_steps: int = 30,
-    true_parameters: tuple[float, float] = (110.0, 0.6),
-    measurement_noise: float = 20.0,
-    gas_prod_coefficient: float = 0.6,
-    random_seed: int = 2026,
-    max_prod: float = 12.0e6,  # CHANGED: 12 Million STB (approx 10% recovery)
-    aquifer_J: float = 15.0,  # CHANGED: Stronger aquifer for a bigger field
-    aquifer_C: float = 1.0e6,  # Aquifer capacity in rb/psi
-) -> pd.DataFrame:
-    rng = np.random.default_rng(random_seed)
-
-    params = MaterialBalancePVT()
-    model = MaterialBalanceModel(
-        pvt_params=params, aquifer_index=aquifer_J, aquifer_capacity=aquifer_C
-    )
-    engine = model.pvt_engine
-
-    time_days = np.linspace(0.0, 2400.0, num=n_steps)
-    cum_oil_schedule = np.linspace(0.0, max_prod, num=n_steps)
-
-    true_pressures = np.zeros(n_steps)
-    cumulative_gors = np.zeros(n_steps)
-    cumulative_wp = np.zeros(n_steps)
-
-    current_pressure = params.initial_pressure
-    true_pressures[0] = current_pressure
-    cumulative_gors[0] = params.solution_gor_initial
-    cum_gas_produced = 0.0
-    cumulative_wp[0] = 0.0
-    we_cumulative = 0.0
-
-    # Prescribe a smooth water-oil ratio curve to ensure rising water production.
-    transition = 0.6 * time_days[-1]
-    wor_max = 1.2
-    wor_curve = wor_max / (
-        1.0 + np.exp(-(time_days - transition) / max(transition * 0.15, 1e-6))
-    )
-    wor_curve = np.clip(wor_curve, 0.0, wor_max)
-    wp_schedule = np.maximum.accumulate(cum_oil_schedule * wor_curve)
-    wp_schedule[0] = 0.0
-
-    for i in range(1, n_steps):
-        delta_np = cum_oil_schedule[i] - cum_oil_schedule[i - 1]
-        dt = time_days[i] - time_days[i - 1]
-
-        instant_gor = _calculate_instantaneous_gor(
-            current_pressure, params, engine, gas_prod_coefficient
-        )
-
-        delta_gp = instant_gor * delta_np
-        cum_gas_produced += delta_gp
-
-        current_np = cum_oil_schedule[i]
-        current_rp = (
-            cum_gas_produced / current_np
-            if current_np > 0
-            else params.solution_gor_initial
-        )
-        cumulative_gors[i] = current_rp
-        current_wp = wp_schedule[i]
-
-        current_pressure, we_cumulative = model.solve_single_step(
-            initial_pressure=current_pressure,
-            we_prev=we_cumulative,
-            dt=dt,
-            N=true_parameters[0],
-            m=true_parameters[1],
-            Np=current_np,
-            Rp=current_rp,
-            Wp=current_wp,
-        )
-        true_pressures[i] = current_pressure
-        cumulative_wp[i] = current_wp
-
-    production_data = pd.DataFrame(
-        {
-            "time_days": time_days,
-            "Np": cum_oil_schedule,
-            "Rp": cumulative_gors,
-            "Wp": cumulative_wp,
-        }
-    )
-
-    noisy_pressures = true_pressures + rng.normal(scale=measurement_noise, size=n_steps)
-    production_data["Pressure_truth"] = true_pressures
-    production_data["Pressure_measured"] = noisy_pressures
-
+def generate_synthetic_dataset(output_csv=None,n_steps=25,true_N=100.0,true_m=0.0,true_parameters=None,
+    pvt_params=None,measurement_noise=15.0,gas_prod_coefficient=0.8,random_seed=2026,
+    max_prod=8e6,aquifer_J=0.0,aquifer_C=1e6,final_Np=None):
+    if true_parameters is not None: true_N,true_m=true_parameters
+    if final_Np is None: final_Np=max_prod
+    rng=np.random.default_rng(random_seed)
+    params=pvt_params or MaterialBalancePVT()
+    model=MaterialBalanceModel(pvt_params=params,aquifer_index=aquifer_J,aquifer_capacity=aquifer_C)
+    engine=model.pvt_engine
+    t=np.linspace(0,2400,n_steps)
+    rates,Np_sched=arps_schedule(t,final_Np=final_Np)
+    # WOR logistic rising; Wp cumulative = integral WOR*q dt (trapezoid per step)
+    wor=1.2/(1+np.exp(-(t-0.6*t[-1])/(0.15*t[-1]+1e-9)))
+    Wp=np.zeros(n_steps)
+    if n_steps>1: Wp[1:]=np.cumsum(0.5*(wor[1:]*rates[1:]+wor[:-1]*rates[:-1])*np.diff(t))
+    pressures=np.zeros(n_steps); Rp=np.zeros(n_steps); pressures[0]=params.initial_pressure
+    Rsi=float(engine.rs_at_initial); Rp[0]=Rsi; cum_gas=0.0; we=0.0; p_cur=params.initial_pressure
+    for i in range(1,n_steps):
+        dNp=Np_sched[i]-Np_sched[i-1]
+        gor=instantaneous_gor(p_cur,params,engine,gas_prod_coefficient)
+        cum_gas+=gor*dNp; rp=cum_gas/Np_sched[i] if Np_sched[i]>0 else Rsi; Rp[i]=rp
+        p_cur,we=model.solve_single_step(p_cur,we,t[i]-t[i-1],true_N,true_m,Np_sched[i],rp,Wp[i],aquifer_index=aquifer_J,aquifer_capacity=aquifer_C)
+        pressures[i]=p_cur
+    noisy=pressures+rng.normal(scale=measurement_noise,size=n_steps); noisy[0]=pressures[0]
+    df=pd.DataFrame({"time_days":t,"Np":Np_sched,"Rp":Rp,"Wp":Wp,"Pressure_truth":pressures,"Pressure_measured":noisy,"oil_rate_stb_d":rates})
     if output_csv is not None:
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        production_data.to_csv(output_csv, index=False)
+        output_csv=Path(output_csv); output_csv.parent.mkdir(parents=True,exist_ok=True); df.to_csv(output_csv,index=False)
+    return df
 
-    return production_data
+def make_scenarios(seed=2026,n_steps=25,noise=15.0):
+    """3 regimes (+aquifer pair = 4 datasets). Truth N=100 MMSTB in all (priors must NOT use this)."""
+    specs={
+      "undersaturated_depletion": dict(pvt=MaterialBalancePVT(initial_pressure=3500,bubble_point=2600),m=0.0,J=0.0,C=1e6),
+      "gas_cap": dict(pvt=MaterialBalancePVT(initial_pressure=3200,bubble_point=3200),m=0.50,J=5.0,C=5e5),
+      "infinite_aquifer": dict(pvt=MaterialBalancePVT(initial_pressure=3200,bubble_point=3200),m=0.20,J=15.0,C=1.0e6),
+      "finite_aquifer": dict(pvt=MaterialBalancePVT(initial_pressure=3200,bubble_point=3200),m=0.20,J=30.0,C=5.0e4),
+    }
+    out={}
+    for _i,(name,s) in enumerate(specs.items()):
+        df=generate_synthetic_dataset(pvt_params=s["pvt"],true_N=100.0,true_m=s["m"],aquifer_J=s["J"],aquifer_C=s["C"],n_steps=n_steps,measurement_noise=(5.0 if 'aquifer' in name else noise),random_seed=seed+101*_i)
+        truth={"N":100.0,"m":s["m"],"J":s["J"],"C":s["C"],"pi":s["pvt"].initial_pressure,"pb":s["pvt"].bubble_point}
+        out[name]=(df,truth,s["pvt"])
+    return out
 
-
-__all__ = ["generate_synthetic_dataset"]
+__all__=["generate_synthetic_dataset","make_scenarios","arps_schedule","instantaneous_gor"]
